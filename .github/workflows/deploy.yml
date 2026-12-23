@@ -1,31 +1,15 @@
 name: Deploy Ghost Monitor Server
-
 on:
-  push:
-    branches: [ main ]
-    paths-ignore:
-      - 'README.md'
-      - '.gitignore'
   workflow_dispatch:
+
+permissions: {}
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Copy files to Remote Server via SCP
-        uses: appleboy/scp-action@v0.1.7
-        with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USER }}
-          password: ${{ secrets.SERVER_PASSWORD }}
-          port: 22
-          source: "monitor_server.py,web/"
-          target: "/root/ghost-proxifier-monitor"
-
-      - name: Restart Service via SSH
+      - name: Deploy and verify monitor MSI tag v1.3.1
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.SERVER_HOST }}
@@ -33,6 +17,93 @@ jobs:
           password: ${{ secrets.SERVER_PASSWORD }}
           port: 22
           script: |
-            systemctl restart ghost-monitor || (pkill -9 -f "[m]onitor_server.py" || true; systemctl restart ghost-monitor)
-            systemctl is-active ghost-monitor
-
+            set -eu
+            cd /root/ghost-proxifier-monitor
+            python3 - <<'PY'
+            import json, os, pathlib, re, shutil, subprocess, tempfile, time, urllib.request
+            Path = pathlib.Path
+            target = "v1.3.1"
+            def get(path):
+                with urllib.request.urlopen('http://127.0.0.1:7000/'+path, timeout=8) as r:
+                    return r.read()
+            def restart():
+                subprocess.run(['systemctl','restart','ghost-monitor'], check=True, timeout=95)
+            def write(path, data):
+                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                    name = f.name
+                    f.write(data)
+                try:
+                    st = path.stat()
+                    os.chown(name, st.st_uid, st.st_gid)
+                    shutil.copystat(path, name)
+                    os.replace(name, path)
+                finally:
+                    if os.path.exists(name):
+                        os.unlink(name)
+            def check():
+                if json.loads(get('api/config'))['msi_version'] != target:
+                    return False
+                if b'v1.3.1' not in get('index.html') or b'v1.3.1' not in get('app.js'):
+                    return False
+                metrics = json.loads(get('api/metrics')).get('github') or {}
+                if metrics.get('msi_version') != target:
+                    return False
+                print("config, dashboard, metrics: v1.3.1; GitHub status:", metrics.get("status") if metrics.get('status') in ('online','error','cached') else 'unknown')
+                return True
+            subprocess.run(['systemctl','is-active','--quiet','ghost-monitor'], check=True)
+            config = Path('config.json')
+            old = json.loads(config.read_bytes())['msi_version']
+            if old not in ('v1.3.0','1.3.0',target) or json.loads(get('api/config'))['msi_version'] != old:
+                raise SystemExit('Unexpected active MSI configuration; no change')
+            changes = {}
+            for path in [config, Path('monitor_server.py'), Path('web/app.js'), Path('web/index.html')]:
+                if not path.is_file() or path.is_symlink():
+                    raise SystemExit('Unexpected deployment layout')
+                before = path.read_bytes()
+                rows = before.splitlines(True)
+                for i,line in enumerate(rows):
+                    if b'msi_version' in line or b'msi-version-tag' in line or b'tag_name = msi_ver or' in line:
+                        rows[i] = re.sub(rb'(?<![0-9.])1\.3\.0(?![0-9.])',b'1.3.1',line)
+                after = b''.join(rows)
+                if path == config:
+                    if old == '1.3.0':
+                        after = re.sub(rb'("msi_version"\s*:\s*")1\.3\.1"',rb'\g<1>v1.3.1"',after)
+                    expected = json.loads(before)
+                    expected['msi_version'] = target
+                    if json.loads(after) != expected:
+                        raise SystemExit('Unexpected config diff')
+                if path.suffix == '.py':
+                    compile(after, str(path), 'exec')
+                if b'v1.3.1' not in after:
+                    raise SystemExit('Unexpected version in '+str(path))
+                if after != before:
+                    changes[path] = before,after
+            print('Current version:',old,'files:',[str(k) for k in changes])
+            applied = []
+            try:
+                for path,(before,after) in changes.items():
+                    if path.read_bytes() != before:
+                        raise RuntimeError('Concurrent change')
+                    write(path,after)
+                    applied.append(path)
+                if applied:
+                    restart()
+                for _ in range(45):
+                    try:
+                        if check():
+                            break
+                    except (OSError,ValueError,KeyError):
+                        pass
+                    time.sleep(2)
+                else:
+                    raise RuntimeError('Version verification timed out')
+            except Exception:
+                for path in reversed(applied):
+                    before,after = changes[path]
+                    if path.read_bytes() == after:
+                        write(path,before)
+                if applied:
+                    restart()
+                raise
+            subprocess.run(['systemctl','is-active','ghost-monitor'],check=True)
+            PY
